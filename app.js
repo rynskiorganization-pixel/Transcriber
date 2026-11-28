@@ -15,7 +15,7 @@ const DIAR_MAX_SEC = isMobile ? 8 * 60 : 15 * 60; // browser speaker-model limit
 
 // ---------- settings ----------
 const DEFAULTS = {
-  model: isMobile ? 'onnx-community/whisper-base' : 'onnx-community/whisper-small',
+  model: 'onnx-community/whisper-small',
   lang: '',
   live: true,
   autoSpk: true,
@@ -27,6 +27,12 @@ function lsGet(k) { try { return localStorage.getItem(k); } catch { return null;
 function lsSet(k, v) { try { localStorage.setItem(k, v); } catch {} }
 function safeJSON(s) { try { return JSON.parse(s) || {}; } catch { return {}; } }
 function saveSettings() { lsSet('mt.settings', JSON.stringify(settings)); }
+// v2: the phone crash was fixed, so phones move back up to Small (better Polish).
+if ((settings.v || 1) < 2) {
+  if (isMobile && /whisper-(base|tiny)$/.test(settings.model)) settings.model = 'onnx-community/whisper-small';
+  settings.v = 2;
+  saveSettings();
+}
 
 // ---------- worker plumbing ----------
 const worker = new Worker('worker.js', { type: 'module' });
@@ -362,7 +368,7 @@ async function importFile(file) {
     sess.duration = pcm.length / 16000;
     sess.pcm16 = [pcm];
     loadModel();
-    const piece = 120 * 16000;
+    const piece = 28 * 16000; // ~30 s pieces so the language is detected for each one
     let pos = 0;
     while (pos < pcm.length) {
       let end = Math.min(pcm.length, pos + piece);
@@ -520,7 +526,8 @@ function renderTranscript() {
   el.innerHTML = sess.segments.map((s) => {
     const n = spkName(sess, s);
     const spk = n ? `<span class="spk" data-l="${esc(s.speaker)}" style="color:${speakerColor(sess, s.speaker)}">${esc(n)}</span>` : '';
-    return `<div class="line"><div class="ts">${fmt(s.start)}</div><div>${spk}${esc(s.text)}</div></div>`;
+    const lg = s.lang ? `<br><span class="lg">${s.lang.toUpperCase()}</span>` : '';
+    return `<div class="line"><div class="ts">${fmt(s.start)}${lg}</div><div>${spk}${esc(s.text)}</div></div>`;
   }).join('');
   if (nearBottom || recording) el.scrollTop = el.scrollHeight;
 }
@@ -602,11 +609,22 @@ function openSettings() {
   $('#settings').showModal();
 }
 $('#settings').addEventListener('close', () => {
-  settings.model = $('#model').value; settings.lang = $('#lang').value;
+  settings.model = $('#model').value; settings.lang = $('#lang').value; syncLangSeg();
   settings.live = $('#live').checked; settings.autoSpk = $('#autoSpk').checked;
   settings.apiKey = $('#apiKey').value.trim(); settings.claudeModel = $('#claudeModel').value.trim() || DEFAULTS.claudeModel;
   saveSettings();
 });
+
+// ---------- language switch on the main screen ----------
+function syncLangSeg() {
+  const r = document.querySelector(`input[name=lng][value="${settings.lang}"]`);
+  if (r) r.checked = true;
+}
+document.querySelectorAll('input[name=lng]').forEach((r) => r.addEventListener('change', () => {
+  settings.lang = r.value; saveSettings();
+  setStatus(r.value ? `Language locked to ${r.value === 'polish' ? 'Polish' : 'English'}.` : 'Auto: each part is kept in the language spoken (PL/EN).');
+}));
+syncLangSeg();
 
 // ---------- wiring ----------
 $('#settingsBtn').onclick = openSettings;

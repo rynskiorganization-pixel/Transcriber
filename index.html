@@ -66,6 +66,7 @@ h1{font-size:19px;margin:0;letter-spacing:-.01em}
 .line{display:grid;grid-template-columns:52px 1fr;gap:8px;padding:6px 0;border-top:1px solid var(--line)}
 .line:first-child{border-top:none}
 .ts{font-size:12px;color:var(--muted);font-variant-numeric:tabular-nums;padding-top:3px}
+.lg{font-size:10px;letter-spacing:.04em;border:1px solid var(--line);border-radius:4px;padding:0 3px}
 .spk{font-weight:600;font-size:13px;cursor:pointer;margin-right:6px}
 .empty{color:var(--muted);font-size:14px;text-align:center;padding:18px 0}
 .actions{display:flex;flex-wrap:wrap;gap:8px}
@@ -102,6 +103,11 @@ dialog::backdrop{background:rgba(0,0,0,.45)}
     <div class="seg" id="sourceSeg">
       <label><input type="radio" name="source" value="mic" checked><span>Microphone</span></label>
       <label id="tabOpt"><input type="radio" name="source" value="tab"><span>Mic + tab audio</span></label>
+    </div>
+    <div class="seg" id="langSeg" aria-label="Language">
+      <label><input type="radio" name="lng" value=""><span>Auto PL/EN</span></label>
+      <label><input type="radio" name="lng" value="polish"><span>Polski</span></label>
+      <label><input type="radio" name="lng" value="english"><span>English</span></label>
     </div>
     <button id="recBtn" aria-label="Start recording"><span class="dot"></span></button>
     <div id="timer">00:00</div>
@@ -157,8 +163,8 @@ dialog::backdrop{background:rgba(0,0,0,.45)}
       <label for="model">Whisper model</label>
       <select id="model">
         <option value="onnx-community/whisper-tiny">Tiny — lightest, for older phones (~40 MB)</option>
-        <option value="onnx-community/whisper-base">Base — recommended on iPhone (~80 MB)</option>
-        <option value="onnx-community/whisper-small">Small — better Polish, newer phones / PC (~250 MB)</option>
+        <option value="onnx-community/whisper-base">Base — faster, less accurate (~150 MB)</option>
+        <option value="onnx-community/whisper-small">Small — recommended, good Polish (~500 MB)</option>
         <option value="onnx-community/whisper-large-v3-turbo">Large v3 Turbo — best, desktop GPU only (~1 GB)</option>
       </select>
       <span class="small" id="deviceInfo"></span>
@@ -166,7 +172,7 @@ dialog::backdrop{background:rgba(0,0,0,.45)}
     <div class="field">
       <label for="lang">Language</label>
       <select id="lang">
-        <option value="">Auto-detect (mixed Polish/English)</option>
+        <option value="">Auto — keeps Polish as Polish, English as English</option>
         <option value="polish">Polski</option>
         <option value="english">English</option>
       </select>

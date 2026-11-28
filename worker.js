@@ -4,6 +4,7 @@ import {
   pipeline,
   AutoProcessor,
   AutoModelForAudioFrameClassification,
+  Tensor,
   env,
 } from 'https://cdn.jsdelivr.net/npm/@huggingface/transformers@3';
 
@@ -35,9 +36,11 @@ async function loadASR(model, prefer) {
     throw new Error('The large model needs WebGPU (desktop Chrome/Edge). Pick "small" or "base".');
   }
   device = gpu ? 'webgpu' : 'wasm';
+  // The encoder is what "hears" the audio: keep it full precision (fp32) for
+  // accuracy, and compress only the decoder. Tiny stays fully compressed.
   const dtype = gpu
     ? { encoder_model: model.includes('large') ? 'fp16' : 'fp32', decoder_model_merged: 'q4' }
-    : 'q8';
+    : model.includes('tiny') ? 'q8' : { encoder_model: 'fp32', decoder_model_merged: 'q8' };
   postMessage({ type: 'status', text: `Loading ${model.split('/')[1]} (${device})…` });
   asr = await pipeline('automatic-speech-recognition', model, {
     device,
@@ -61,11 +64,50 @@ function clean(text) {
   return HALLUCINATIONS.some((r) => r.test(t)) ? '' : t;
 }
 
+// transformers.js has no language detection: without a language it silently
+// uses English, and Whisper then TRANSLATES Polish speech into English.
+// So we detect it ourselves: one decoder step after <|startoftranscript|>,
+// and compare the model's scores for the candidate language tokens only.
+const CANDIDATES = ['pl', 'en'];
+const CODES = { polish: 'pl', english: 'en', pl: 'pl', en: 'en' };
+let detectFailed = false;
+
+async function detectLanguage(p, audio) {
+  const slice = audio.subarray(0, Math.min(audio.length, 30 * 16000));
+  const { input_features } = await p.processor(slice);
+  const gc = p.model.generation_config;
+  const decoder_input_ids = new Tensor('int64', BigInt64Array.from([BigInt(gc.decoder_start_token_id)]), [1, 1]);
+  const out = await p.model({ input_features, decoder_input_ids });
+  const row = out.logits.data;
+  const vocab = out.logits.dims.at(-1);
+  const base = row.length - vocab; // last position
+  let best = null, bestV = -Infinity;
+  for (const c of CANDIDATES) {
+    const id = gc.lang_to_id?.[`<|${c}|>`];
+    if (id != null && row[base + id] > bestV) { bestV = row[base + id]; best = c; }
+  }
+  try {
+    out.logits.dispose?.();
+    for (const t of Object.values(out.past_key_values ?? {})) t?.dispose?.();
+    out.encoder_outputs?.dispose?.();
+  } catch {}
+  return best;
+}
+
 async function transcribe({ id, audio, offset, language, model, prefer }) {
   const p = await loadASR(model, prefer);
   const dur = audio.length / 16000;
+  let lang = CODES[language] || null;
+  if (!lang) {
+    try { lang = await detectLanguage(p, audio); }
+    catch (err) {
+      if (!detectFailed) postMessage({ type: 'status', text: 'Language detection failed, using Polish: ' + (err?.message || err) });
+      detectFailed = true;
+    }
+    lang = lang || 'pl'; // never fall back to English (that would translate Polish)
+  }
   const out = await p(audio, {
-    language: language || undefined, // undefined = auto-detect per 30 s window
+    language: lang,
     task: 'transcribe',
     return_timestamps: true,
     chunk_length_s: 30,
@@ -78,7 +120,7 @@ async function transcribe({ id, audio, offset, language, model, prefer }) {
     if (!text) continue;
     const s = c.timestamp?.[0] ?? 0;
     const e = c.timestamp?.[1] ?? dur;
-    segments.push({ start: offset + s, end: offset + Math.min(e, dur), text });
+    segments.push({ start: offset + s, end: offset + Math.min(e, dur), text, lang });
   }
   postMessage({ type: 'segments', id, segments });
 }
