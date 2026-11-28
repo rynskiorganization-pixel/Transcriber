@@ -129,6 +129,7 @@ dialog::backdrop{background:rgba(0,0,0,.45)}
     <div class="actions" id="actions" style="margin-top:12px">
       <button class="btn" id="speakersBtn" disabled>Identify speakers</button>
       <button class="btn primary" id="summaryBtn" disabled>Summary + actions</button>
+      <button class="btn" id="saveDriveBtn" disabled>Save to Drive</button>
       <div class="menu">
         <button class="btn" id="exportBtn" disabled>Export ▾</button>
         <div class="menu-list hidden" id="exportMenu">
@@ -149,7 +150,7 @@ dialog::backdrop{background:rgba(0,0,0,.45)}
   </section>
 
   <section class="card">
-    <div class="section-h"><h2>Saved on this device</h2></div>
+    <div class="section-h"><h2>Saved on this device</h2><button class="btn hidden" id="syncBtn">Upload to Drive</button></div>
     <div id="history"><div class="empty">No recordings yet.</div></div>
   </section>
 
@@ -179,6 +180,15 @@ dialog::backdrop{background:rgba(0,0,0,.45)}
     </div>
     <label class="check"><input type="checkbox" id="live"> <span><b>Live transcription</b><br><span class="small">Transcribe while recording. Turn off on older phones to save battery — it then runs after you stop.</span></span></label>
     <label class="check"><input type="checkbox" id="autoSpk"> <span><b>Identify speakers automatically</b><br><span class="small">After stopping. In "Mic + tab audio" mode you're labelled Me and the call is Them. Mic-only: up to 3 voices, recordings up to ~15 min (8 on phones).</span></span></label>
+    <div class="field">
+      <label>Google Drive</label>
+      <label class="check" style="margin-bottom:8px"><input type="checkbox" id="driveAuto"> <span><b>Upload automatically</b><br><span class="small">After each recording, the audio and transcript go to a “Meeting Transcriber” folder in your Drive (only while the app is open).</span></span></label>
+      <input type="text" id="driveClientId" placeholder="Client ID … .apps.googleusercontent.com" autocomplete="off" autocapitalize="off" spellcheck="false">
+      <div class="row" style="justify-content:flex-start;margin-top:8px">
+        <button type="button" class="btn" id="driveConnect">Connect Google Drive</button>
+        <span class="small" id="driveState"></span>
+      </div>
+    </div>
     <div class="field">
       <label for="apiKey">Claude API key (for summaries)</label>
       <input type="password" id="apiKey" placeholder="sk-ant-…" autocomplete="off">

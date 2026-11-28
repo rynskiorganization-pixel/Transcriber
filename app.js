@@ -2,6 +2,8 @@
 // Records, transcribes locally with Whisper (worker.js), labels speakers,
 // summarises via the Claude API (opt-in), exports, and keeps history in IndexedDB.
 
+import * as drive from './drive.js';
+
 const $ = (s) => document.querySelector(s);
 const isMobile = /Android|iPhone|iPad|iPod/i.test(navigator.userAgent) ||
   (navigator.maxTouchPoints > 1 && /Mac/.test(navigator.platform));
@@ -21,6 +23,8 @@ const DEFAULTS = {
   autoSpk: true,
   apiKey: '',
   claudeModel: 'claude-sonnet-5-5',
+  driveAuto: false,
+  driveClientId: '',
 };
 const settings = Object.assign({}, DEFAULTS, safeJSON(lsGet('mt.settings')));
 function lsGet(k) { try { return localStorage.getItem(k); } catch { return null; } }
@@ -262,6 +266,7 @@ async function cutChunk(sess, final) {
 
 async function stopRecording() {
   if (!recording) return;
+  const tokP = askDriveTokenNow(); // must run inside the Stop tap
   recording = false;
   clearInterval(timerInt);
   releaseWakeLock();
@@ -290,12 +295,12 @@ async function stopRecording() {
   if (!settings.live) for (const d of deferred) enqueue(sess, sess.pcm16[d.idx].slice(), d.offset);
   setStatus('Finishing transcription…');
   await chain;
-  await finishSession(sess);
+  await finishSession(sess, tokP);
   $('#recBtn').disabled = false;
   $('#importBtn').disabled = false;
 }
 
-async function finishSession(sess) {
+async function finishSession(sess, tokP = null) {
   if (sess.source === 'tab') labelByChannel(sess);
   else if (settings.autoSpk && sess.segments.length) await identifySpeakers(sess, true);
   sess.pcm16 = sess.pcm16.filter(Boolean);
@@ -303,8 +308,8 @@ async function finishSession(sess) {
   setStatus(sess.segments.length ? 'Done — saved on this device.' : 'Done — no speech detected.');
   setButtons(true);
   renderAll();
-  checkCrash();
-renderHistory();
+  renderHistory();
+  if (driveOn()) { if (tokP) await tokP; await driveSync(sess); }
 }
 
 // ---------- speakers ----------
@@ -347,7 +352,7 @@ async function identifySpeakers(sess, auto = false) {
       const best = Object.entries(score).sort((a, b) => b[1] - a[1])[0];
       if (best) s.speaker = name(best[0]);
     }
-    if (!auto) { await dbPut(sess); setStatus('Speakers labelled. Tap a name to rename it.'); }
+    if (!auto) { markChanged(sess); await dbPut(sess); setStatus('Speakers labelled. Tap a name to rename it.'); driveSyncQuiet(sess); }
     if (sess === current) renderTranscript();
   } catch (err) {
     setStatus('⚠ Speaker labels failed: ' + err.message);
@@ -419,7 +424,9 @@ async function summarize() {
     const data = await res.json();
     if (!res.ok) throw new Error(data?.error?.message || res.statusText);
     sess.summary = data.content.filter((c) => c.type === 'text').map((c) => c.text).join('\n');
+    markChanged(sess);
     await dbPut(sess);
+    driveSyncQuiet(sess);
     renderSummary();
     setStatus('Summary ready.');
   } catch (err) {
@@ -469,9 +476,37 @@ function toSRT(sess) {
   return sess.segments.map((s, i) => `${i + 1}\n${t(s.start)} --> ${t(s.end)}\n${spkName(sess, s) ? spkName(sess, s) + ': ' : ''}${s.text}\n`).join('\n');
 }
 
+function baseName(sess) { return sess.title.replace(/[\\/:*?"<>|]+/g, '-').trim() || 'meeting'; }
+function audioExt(mime = '') {
+  return /mp4|m4a|aac/.test(mime) ? 'm4a' : /ogg/.test(mime) ? 'ogg' : /mpeg|mp3/.test(mime) ? 'mp3' : /wav/.test(mime) ? 'wav' : 'webm';
+}
+function bundleFiles(sess, { audio = true, md = true } = {}) {
+  const out = [];
+  if (md) out.push({ key: 'md', name: baseName(sess) + '.md', blob: new Blob([toMarkdown(sess)], { type: 'text/markdown' }) });
+  if (audio && sess.audioBlob) out.push({ key: 'audio', name: baseName(sess) + '.' + audioExt(sess.mime), blob: sess.audioBlob });
+  return out;
+}
+
+// Option B: hand audio + transcript to the share sheet together
+// (iPhone: Save to Files → Google Drive, or the Drive app).
+async function saveBundle() {
+  const files = bundleFiles(current).map((f) => new File([f.blob], f.name, { type: f.blob.type || 'application/octet-stream' }));
+  if (navigator.canShare?.({ files })) {
+    try { await navigator.share({ files, title: current.title }); return; }
+    catch (e) { if (e.name === 'AbortError') return; }
+  }
+  for (const f of files) {
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(f); a.download = f.name;
+    document.body.appendChild(a); a.click(); a.remove();
+    setTimeout(() => URL.revokeObjectURL(a.href), 10000);
+    await new Promise((r) => setTimeout(r, 400));
+  }
+}
+
 async function exportAs(kind) {
   const sess = current;
-  const base = sess.title.replace(/[\\/:*?"<>|]+/g, '-').trim() || 'meeting';
+  const base = baseName(sess);
   let blob, name;
   if (kind === 'md') { blob = new Blob([toMarkdown(sess)], { type: 'text/markdown' }); name = base + '.md'; }
   else if (kind === 'txt') { blob = new Blob([toText(sess)], { type: 'text/plain' }); name = base + '.txt'; }
@@ -482,8 +517,7 @@ async function exportAs(kind) {
   } else if (kind === 'audio') {
     if (!sess.audioBlob) return setStatus('No audio saved for this session.');
     blob = sess.audioBlob;
-    const ext = /mp4|m4a|aac/.test(sess.mime) ? 'm4a' : /ogg/.test(sess.mime) ? 'ogg' : /mpeg|mp3/.test(sess.mime) ? 'mp3' : /wav/.test(sess.mime) ? 'wav' : 'webm';
-    name = base + '.' + ext;
+    name = base + '.' + audioExt(sess.mime);
   } else if (kind === 'copy') {
     try { await navigator.clipboard.writeText(toMarkdown(sess)); setStatus('Copied.'); } catch { setStatus('Copy failed.'); }
     return;
@@ -505,6 +539,7 @@ function setButtons(on) {
   $('#speakersBtn').disabled = !has || current.source === 'tab';
   $('#summaryBtn').disabled = !has;
   $('#exportBtn').disabled = !(on && current);
+  $('#saveDriveBtn').disabled = !(on && current);
 }
 function esc(s) { return s.replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c])); }
 
@@ -561,9 +596,10 @@ function renderAll() {
 async function renderHistory() {
   const list = await dbAll();
   const el = $('#history');
+  updateSyncBtn(list);
   if (!list.length) { el.innerHTML = '<div class="empty">No recordings yet.</div>'; return; }
   list.sort((a, b) => b.created - a.created);
-  el.innerHTML = list.map((s) => `<div class="hist"><div><b>${esc(s.title)}</b><br><span class="small">${new Date(s.created).toLocaleDateString()} · ${fmt(s.duration)} · ${s.segments.length} lines${s.summary ? ' · summary' : ''}</span></div>
+  el.innerHTML = list.map((s) => `<div class="hist"><div><b>${esc(s.title)}</b><br><span class="small">${new Date(s.created).toLocaleDateString()} · ${fmt(s.duration)} · ${s.segments.length} lines${s.summary ? ' · summary' : ''}${driveBadge(s)}</span></div>
     <div class="row" style="flex-wrap:nowrap"><button class="btn" data-open="${s.id}">Open</button><button class="btn" data-del="${s.id}" aria-label="Delete">✕</button></div></div>`).join('');
 }
 
@@ -606,13 +642,18 @@ function openSettings() {
   $('#model').value = settings.model; $('#lang').value = settings.lang;
   $('#live').checked = settings.live; $('#autoSpk').checked = settings.autoSpk;
   $('#apiKey').value = settings.apiKey; $('#claudeModel').value = settings.claudeModel;
+  $('#driveAuto').checked = settings.driveAuto; $('#driveClientId').value = settings.driveClientId;
+  renderDriveState();
+  if (settings.driveClientId) drive.loadGIS().catch(() => {});
   $('#settings').showModal();
 }
 $('#settings').addEventListener('close', () => {
   settings.model = $('#model').value; settings.lang = $('#lang').value; syncLangSeg();
   settings.live = $('#live').checked; settings.autoSpk = $('#autoSpk').checked;
   settings.apiKey = $('#apiKey').value.trim(); settings.claudeModel = $('#claudeModel').value.trim() || DEFAULTS.claudeModel;
+  readDriveFields();
   saveSettings();
+  renderHistory();
 });
 
 // ---------- language switch on the main screen ----------
@@ -626,6 +667,97 @@ document.querySelectorAll('input[name=lng]').forEach((r) => r.addEventListener('
 }));
 syncLangSeg();
 
+// ---------- Google Drive (option A: automatic) ----------
+function driveOn() { return !!(settings.driveAuto && settings.driveClientId); }
+function markChanged(sess) { sess.drive ??= { ids: {}, md: false, audio: false }; sess.drive.md = false; }
+function needsSync(s) {
+  if (!s.segments?.length && !s.audioBlob) return false;
+  const d = s.drive;
+  return !d || !d.md || (!!s.audioBlob && !d.audio);
+}
+function driveBadge(s) {
+  if (!driveOn() && !s.drive?.ids?.folder) return '';
+  return needsSync(s) ? ' · ☁ waiting' : ' · ☁ in Drive';
+}
+function readDriveFields() {
+  settings.driveAuto = $('#driveAuto').checked;
+  settings.driveClientId = $('#driveClientId').value.trim();
+}
+function renderDriveState(msg) {
+  const el = $('#driveState');
+  if (msg) { el.textContent = msg; return; }
+  if (!settings.driveClientId) el.textContent = 'Paste your Client ID first (see README).';
+  else el.textContent = drive.tokenValid(60) ? 'Connected ✓' : 'Not connected yet';
+}
+function updateSyncBtn(list) {
+  const n = driveOn() ? list.filter(needsSync).length : 0;
+  const b = $('#syncBtn');
+  b.classList.toggle('hidden', n === 0);
+  b.textContent = `Upload ${n} to Drive`;
+}
+
+// Called inside a tap: if the Google sign-in has expired, renew it now so the
+// upload after transcription doesn't need another tap.
+function askDriveTokenNow() {
+  if (!driveOn() || drive.tokenValid(20 * 60) || !drive.gisReady()) return null;
+  return drive.requestToken(settings.driveClientId).catch((e) => { setStatus('⚠ ' + e.message); return null; });
+}
+
+let syncChain = Promise.resolve();
+function driveSync(sess, { quiet = false } = {}) {
+  syncChain = syncChain.then(async () => {
+    if (!driveOn() || !needsSync(sess)) return;
+    const token = drive.currentToken();
+    if (!token) {
+      if (!quiet) setStatus('Saved here. Tap “Upload to Drive” below to send it to Google Drive.');
+      renderHistory();
+      return;
+    }
+    sess.drive ??= { ids: {}, md: false, audio: false };
+    const files = bundleFiles(sess, { md: !sess.drive.md, audio: !!sess.audioBlob && !sess.drive.audio });
+    const when = new Date(sess.created);
+    const p = (n) => String(n).padStart(2, '0');
+    const folderName = `${when.getFullYear()}-${p(when.getMonth() + 1)}-${p(when.getDate())} ${p(when.getHours())}${p(when.getMinutes())} ${baseName(sess)}`;
+    try {
+      setStatus('Uploading to Google Drive…');
+      sess.drive.ids = await drive.syncFiles(token, folderName, files, sess.drive.ids);
+      for (const f of files) sess.drive[f.key] = true;
+      await dbPut(sess);
+      setStatus('Saved to Google Drive ✓');
+    } catch (e) {
+      setStatus('⚠ ' + e.message + (e.auth ? ' Tap “Upload to Drive” to sign in again.' : ' It will retry.'));
+    }
+    renderHistory();
+  });
+  return syncChain;
+}
+function driveSyncQuiet(sess) { if (driveOn()) driveSync(sess, { quiet: true }); }
+
+async function driveSyncAll() {
+  for (const s of await dbAll()) if (needsSync(s)) await driveSync(s, { quiet: true });
+  if (current) { const fresh = await dbGet(current.id); if (fresh) current.drive = fresh.drive; }
+}
+
+// Tap handler: sign in if needed, then upload everything waiting.
+async function connectAndSync(consent = false) {
+  if (!settings.driveClientId) { setStatus('Add your Google Client ID in Settings first.'); openSettings(); return; }
+  if (!drive.gisReady()) {
+    renderDriveState('Loading Google sign-in…');
+    try { await drive.loadGIS(); renderDriveState('Ready — tap Connect again.'); setStatus('Google sign-in loaded — tap the button again.'); }
+    catch (e) { renderDriveState(e.message); setStatus('⚠ ' + e.message); }
+    return;
+  }
+  try {
+    if (consent || !drive.tokenValid(5 * 60)) await drive.requestToken(settings.driveClientId, { consent });
+    renderDriveState();
+    await driveSyncAll();
+    renderHistory();
+  } catch (e) {
+    renderDriveState(e.message);
+    setStatus('⚠ ' + e.message);
+  }
+}
+
 // ---------- wiring ----------
 $('#settingsBtn').onclick = openSettings;
 $('#recBtn').onclick = () => (recording ? stopRecording() : startRecording());
@@ -633,27 +765,36 @@ $('#importBtn').onclick = () => $('#fileIn').click();
 $('#fileIn').onchange = (e) => { const f = e.target.files[0]; e.target.value = ''; if (f) importFile(f); };
 $('#speakersBtn').onclick = async () => { $('#speakersBtn').disabled = true; await identifySpeakers(current); $('#speakersBtn').disabled = false; };
 $('#summaryBtn').onclick = summarize;
+$('#saveDriveBtn').onclick = saveBundle;
+$('#syncBtn').onclick = () => connectAndSync(false);
+$('#driveConnect').onclick = () => {
+  readDriveFields();
+  if (!settings.driveAuto) { settings.driveAuto = true; $('#driveAuto').checked = true; }
+  saveSettings();
+  connectAndSync(!drive.tokenValid(60));
+};
+$('#driveClientId').addEventListener('change', () => { readDriveFields(); saveSettings(); renderDriveState(); if (settings.driveClientId) drive.loadGIS().catch(() => {}); });
+window.addEventListener('online', () => { if (driveOn() && drive.tokenValid(60)) driveSyncAll(); });
 $('#exportBtn').onclick = (e) => { e.stopPropagation(); $('#exportMenu').classList.toggle('hidden'); };
 document.addEventListener('click', () => $('#exportMenu').classList.add('hidden'));
 $('#exportMenu').onclick = (e) => { const x = e.target.dataset.x; if (x) exportAs(x); };
 $('#sessTitle').onclick = async () => {
   if (!current || recording) return;
   const t = prompt('Rename this meeting', current.title);
-  if (t && t.trim()) { current.title = t.trim(); await dbPut(current); renderAll(); renderHistory(); }
+  if (t && t.trim()) { current.title = t.trim(); markChanged(current); await dbPut(current); renderAll(); renderHistory(); driveSyncQuiet(current); }
 };
 $('#transcript').onclick = async (e) => {
   const l = e.target.closest('.spk')?.dataset.l;
   if (!l || recording) return;
   const n = prompt(`Name for ${current.speakerNames[l] || l}`, current.speakerNames[l] || l);
-  if (n && n.trim()) { current.speakerNames[l] = n.trim(); await dbPut(current); renderTranscript(); }
+  if (n && n.trim()) { current.speakerNames[l] = n.trim(); markChanged(current); await dbPut(current); renderTranscript(); driveSyncQuiet(current); }
 };
 $('#history').onclick = async (e) => {
   const open = e.target.dataset.open, del = e.target.dataset.del;
   if (recording) return;
   if (open) { current = await dbGet(open); current.pcm16 = []; renderAll(); setButtons(true); window.scrollTo({ top: 0, behavior: 'smooth' }); }
   if (del && confirm('Delete this recording and transcript?')) {
-    await dbDel(del); if (current?.id === del) { current = null; renderAll(); setButtons(false); } checkCrash();
-renderHistory();
+    await dbDel(del); if (current?.id === del) { current = null; renderAll(); setButtons(false); } renderHistory();
   }
 };
 
@@ -663,3 +804,7 @@ if (navigator.storage?.persist) navigator.storage.persist().catch(() => {});
 if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').catch(() => {});
 checkCrash();
 renderHistory();
+if (driveOn()) {
+  drive.loadGIS().catch(() => {});
+  if (drive.tokenValid(60)) driveSyncAll(); // retry anything that failed while offline
+}
