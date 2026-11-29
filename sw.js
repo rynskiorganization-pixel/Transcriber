@@ -1,6 +1,6 @@
 // Offline support: cache the app shell and the transformers.js library.
 // Whisper model files are cached separately by transformers.js itself.
-const CACHE = 'mt-v4';
+const CACHE = 'mt-v5';
 const SHELL = ['./', 'index.html', 'app.js', 'drive.js', 'worker.js', 'capture-worklet.js', 'manifest.webmanifest',
   'icon.svg', 'icon-192.png', 'icon-512.png'];
 

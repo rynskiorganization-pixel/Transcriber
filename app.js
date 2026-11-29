@@ -47,6 +47,17 @@ let queued = 0;
 let speakersResolve = null;
 const downloads = {};
 
+let workerDead = false;
+worker.onerror = (e) => {
+  e.preventDefault?.();
+  workerDead = true;
+  const err = new Error('The speech engine could not load. Check the internet connection, then close and reopen the app.');
+  for (const j of jobs.values()) j.reject(err);
+  jobs.clear();
+  if (speakersResolve) { speakersResolve.reject(err); speakersResolve = null; }
+  setStatus('⚠ ' + err.message);
+};
+
 worker.onmessage = (e) => {
   const m = e.data;
   if (m.type === 'segments') { jobs.get(m.id)?.resolve(m.segments); jobs.delete(m.id); }
@@ -95,6 +106,7 @@ function checkCrash() {
 
 function transcribeJob(audio, offset) {
   const id = ++jobSeq;
+  if (workerDead) return Promise.reject(new Error('The speech engine could not load. Close and reopen the app.'));
   return new Promise((resolve, reject) => {
     jobs.set(id, { resolve, reject });
     worker.postMessage({ type: 'transcribe', id, audio, offset, language: settings.lang,
@@ -305,11 +317,17 @@ async function finishSession(sess, tokP = null) {
   else if (settings.autoSpk && sess.segments.length) await identifySpeakers(sess, true);
   sess.pcm16 = sess.pcm16.filter(Boolean);
   await dbPut(sess);
-  setStatus(sess.segments.length ? 'Done — saved on this device.' : 'Done — no speech detected.');
+  setStatus(workerDead ? '⚠ Recording saved, but the speech engine could not load. Check the internet connection, then close and reopen the app.'
+    : sess.segments.length ? 'Done — saved on this device.' : 'Done — no speech detected.');
   setButtons(true);
   renderAll();
   renderHistory();
-  if (driveOn()) { if (tokP) await tokP; await driveSync(sess); }
+  // Drive runs in the background: a sign-in that never answers must not freeze the app.
+  if (driveOn()) (async () => { if (tokP) await withTimeout(tokP, 90000).catch(() => null); await driveSync(sess); })();
+}
+
+function withTimeout(p, ms) {
+  return Promise.race([p, new Promise((_, rej) => setTimeout(() => rej(new Error('Google sign-in did not finish.')), ms))]);
 }
 
 // ---------- speakers ----------
@@ -687,7 +705,8 @@ function renderDriveState(msg) {
   const el = $('#driveState');
   if (msg) { el.textContent = msg; return; }
   if (!settings.driveClientId) el.textContent = 'Paste your Client ID first (see README).';
-  else el.textContent = drive.tokenValid(60) ? 'Connected ✓' : 'Not connected yet';
+  else if (drive.tokenValid(60)) el.textContent = 'Connected ✓';
+  else el.textContent = lsGet('mt.driveAuthBad') ? 'Sign-in failed last time — tap Connect to retry' : 'Not connected yet';
 }
 function updateSyncBtn(list) {
   const n = driveOn() ? list.filter(needsSync).length : 0;
@@ -699,8 +718,11 @@ function updateSyncBtn(list) {
 // Called inside a tap: if the Google sign-in has expired, renew it now so the
 // upload after transcription doesn't need another tap.
 function askDriveTokenNow() {
-  if (!driveOn() || drive.tokenValid(20 * 60) || !drive.gisReady()) return null;
-  return drive.requestToken(settings.driveClientId).catch((e) => { setStatus('⚠ ' + e.message); return null; });
+  if (!driveOn() || drive.tokenValid(20 * 60) || !drive.gisReady() || lsGet('mt.driveAuthBad')) return null;
+  lsSet('mt.driveAuthBad', '1'); // cleared only when a sign-in succeeds
+  return drive.requestToken(settings.driveClientId)
+    .then((t) => { lsSet('mt.driveAuthBad', ''); return t; })
+    .catch((e) => { setStatus('⚠ Google Drive: ' + e.message); return null; });
 }
 
 let syncChain = Promise.resolve();
@@ -748,7 +770,8 @@ async function connectAndSync(consent = false) {
     return;
   }
   try {
-    if (consent || !drive.tokenValid(5 * 60)) await drive.requestToken(settings.driveClientId, { consent });
+    if (consent || !drive.tokenValid(5 * 60)) await withTimeout(drive.requestToken(settings.driveClientId, { consent }), 120000);
+    lsSet('mt.driveAuthBad', '');
     renderDriveState();
     await driveSyncAll();
     renderHistory();
@@ -773,7 +796,7 @@ $('#driveConnect').onclick = () => {
   saveSettings();
   connectAndSync(!drive.tokenValid(60));
 };
-$('#driveClientId').addEventListener('change', () => { readDriveFields(); saveSettings(); renderDriveState(); if (settings.driveClientId) drive.loadGIS().catch(() => {}); });
+$('#driveClientId').addEventListener('change', () => { lsSet('mt.driveAuthBad', ''); readDriveFields(); saveSettings(); renderDriveState(); if (settings.driveClientId) drive.loadGIS().catch(() => {}); });
 window.addEventListener('online', () => { if (driveOn() && drive.tokenValid(60)) driveSyncAll(); });
 $('#exportBtn').onclick = (e) => { e.stopPropagation(); $('#exportMenu').classList.toggle('hidden'); };
 document.addEventListener('click', () => $('#exportMenu').classList.add('hidden'));
