@@ -16,6 +16,8 @@ const MODELS = ['onnx-community/whisper-large-v3-turbo', 'onnx-community/whisper
 const DIAR_MAX_SEC = isMobile ? 8 * 60 : 15 * 60; // browser speaker-model limit
 
 // ---------- settings ----------
+// Google OAuth Client ID for this app (public identifier, not a secret).
+const BUILTIN_CLIENT_ID = '334892215110-h3rioo5tvhv021d4efktatnde7g0c9q3.apps.googleusercontent.com';
 const DEFAULTS = {
   model: 'onnx-community/whisper-small',
   lang: '',
@@ -24,7 +26,7 @@ const DEFAULTS = {
   apiKey: '',
   claudeModel: 'claude-sonnet-5-5',
   driveAuto: false,
-  driveClientId: '',
+  driveClientId: BUILTIN_CLIENT_ID,
 };
 const settings = Object.assign({}, DEFAULTS, safeJSON(lsGet('mt.settings')));
 function lsGet(k) { try { return localStorage.getItem(k); } catch { return null; } }
@@ -35,6 +37,13 @@ function saveSettings() { lsSet('mt.settings', JSON.stringify(settings)); }
 if ((settings.v || 1) < 2) {
   if (isMobile && /whisper-(base|tiny)$/.test(settings.model)) settings.model = 'onnx-community/whisper-small';
   settings.v = 2;
+  saveSettings();
+}
+// v3: use the built-in Client ID (an ID pasted on the phone may have a typo).
+if (settings.v < 3) {
+  settings.driveClientId = BUILTIN_CLIENT_ID;
+  lsSet('mt.driveAuthBad', '');
+  settings.v = 3;
   saveSettings();
 }
 
